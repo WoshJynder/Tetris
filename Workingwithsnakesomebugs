@@ -1,0 +1,597 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <Preferences.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// ===== DISPLAY =====
+#define SDA_PIN 5
+#define SCL_PIN 6
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+#define OLED_ADDRESS 0x3C
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+Preferences preferences;
+
+// ===== BUTTONS =====
+#define BTN_LEFT 1
+#define BTN_RIGHT 20
+#define BTN_ROTATE 2
+#define BTN_DROP 21
+
+// ===== GAME CONSTANTS =====
+#define GRID_WIDTH 12
+#define GRID_HEIGHT 24
+#define BLOCK_SIZE 5
+#define GRID_X 2
+#define GRID_Y 12
+
+// Game board: 0 = empty, 1-7 = tetromino type
+uint8_t board[GRID_HEIGHT][GRID_WIDTH];
+uint32_t score = 0;
+uint32_t highScore = 0;
+uint32_t level = 1;
+bool gameOver = false;
+
+// Current piece
+int currentPiece = 0;
+int pieceX = 3;
+int pieceY = 0;
+
+// Snake game constants
+#define SNAKE_WIDTH 12
+#define SNAKE_HEIGHT 12
+#define SNAKE_BLOCK_SIZE 5
+#define SNAKE_X 2
+#define SNAKE_Y 4
+
+int snakeX[SNAKE_WIDTH * SNAKE_HEIGHT];
+int snakeY[SNAKE_WIDTH * SNAKE_HEIGHT];
+uint8_t snakeLength = 0;
+uint8_t snakeDir = 1; // 0=up,1=right,2=down,3=left
+int snakeFoodX = 0;
+int snakeFoodY = 0;
+unsigned long lastSnakeMoveTime = 0;
+unsigned long snakeMoveInterval = 300; // ms
+
+// Menu and app state
+enum AppState { STATE_SPLASH, STATE_MENU, STATE_TETRIS, STATE_SNAKE, STATE_GAMEOVER };
+AppState appState = STATE_SPLASH;
+AppState lastGame = STATE_TETRIS;
+
+enum MenuItem { MENU_TETRIS, MENU_SNAKE };
+uint8_t menuIndex = MENU_TETRIS;
+const uint8_t MENU_ITEM_COUNT = 2;
+
+unsigned long splashStartTime = 0;
+const unsigned long SPLASH_DURATION = 2000;
+
+// Timing
+unsigned long lastDropTime = 0;
+unsigned long dropInterval = 500; // ms
+
+// Button debouncing
+unsigned long lastButtonTime[4] = {0, 0, 0, 0};
+const int DEBOUNCE_DELAY = 150;
+
+// ===== TETROMINO DEFINITIONS =====
+// Each tetromino has 4 rotation states, each with 4 block positions (x, y relative to top-left)
+const int8_t initial_offsets[7][4][2] = {
+  // I
+  {{-1,0},{0,0},{1,0},{2,0}},
+  // O
+  {{0,0},{1,0},{0,1},{1,1}},
+  // T
+  {{0,-1},{-1,0},{0,0},{1,0}},
+  // S
+  {{0,-1},{1,-1},{-1,0},{0,0}},
+  // Z
+  {{-1,-1},{0,-1},{0,0},{1,0}},
+  // J
+  {{-1,-1},{0,-1},{0,0},{0,1}},
+  // L
+  {{1,-1},{0,-1},{0,0},{0,1}}
+};
+
+const int8_t pivot[7][2] = {
+  {1,1}, // I
+  {0,0}, // O
+  {0,0}, // T
+  {0,0}, // S
+  {0,0}, // Z
+  {0,0}, // J
+  {0,0} // L
+};
+
+// Current piece offsets
+int8_t current_offsets[4][2];
+
+// ===== UTILITY FUNCTIONS =====
+void initBoard() {
+  for (int y = 0; y < GRID_HEIGHT; y++) {
+    for (int x = 0; x < GRID_WIDTH; x++) {
+      board[y][x] = 0;
+    }
+  }
+}
+
+bool canMove(int8_t offsets[4][2], int newX, int newY) {
+  for (int i = 0; i < 4; i++) {
+    int blockX = newX + offsets[i][0];
+    int blockY = newY + offsets[i][1];
+    
+    // Check boundaries
+    if (blockX < 0 || blockX >= GRID_WIDTH || blockY >= GRID_HEIGHT) {
+      return false;
+    }
+    
+    // Check collision with board
+    if (blockY >= 0 && board[blockY][blockX] != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void placePiece() {
+  for (int i = 0; i < 4; i++) {
+    int blockX = pieceX + current_offsets[i][0];
+    int blockY = pieceY + current_offsets[i][1];
+    
+    if (blockY >= 0 && blockY < GRID_HEIGHT && blockX >= 0 && blockX < GRID_WIDTH) {
+      board[blockY][blockX] = currentPiece + 1;
+    }
+  }
+}
+
+void spawnPiece() {
+  currentPiece = random(7);
+  pieceX = 3;
+  pieceY = 0;
+  memcpy(current_offsets, initial_offsets[currentPiece], sizeof(current_offsets));
+  
+  if (!canMove(current_offsets, pieceX, pieceY)) {
+    gameOver = true;
+  }
+}
+
+int clearLines() {
+  int linesCleared = 0;
+  
+  for (int y = GRID_HEIGHT - 1; y >= 0; y--) {
+    bool fullLine = true;
+    for (int x = 0; x < GRID_WIDTH; x++) {
+      if (board[y][x] == 0) {
+        fullLine = false;
+        break;
+      }
+    }
+    
+    if (fullLine) {
+      // Shift rows down
+      for (int shiftY = y; shiftY > 0; shiftY--) {
+        for (int x = 0; x < GRID_WIDTH; x++) {
+          board[shiftY][x] = board[shiftY - 1][x];
+        }
+      }
+      for (int x = 0; x < GRID_WIDTH; x++) {
+        board[0][x] = 0;
+      }
+      linesCleared++;
+      y++; // Check this row again
+    }
+  }
+  
+  if (linesCleared > 0) {
+    score += linesCleared * linesCleared * 100;
+    level = 1 + (score / 1000);
+    uint32_t newInterval = 500 - (level * 30);
+    dropInterval = (newInterval < 100) ? 100 : newInterval;
+  }
+  
+  return linesCleared;
+}
+
+// ===== BUTTON HANDLING =====
+bool buttonPressed(int buttonNum, int pin) {
+  if (millis() - lastButtonTime[buttonNum] < DEBOUNCE_DELAY) {
+    return false;
+  }
+  
+  if (digitalRead(pin) == LOW) {
+    lastButtonTime[buttonNum] = millis();
+    return true;
+  }
+  return false;
+}
+
+// ===== RENDERING =====
+void drawBlock(int x, int y, uint8_t color) {
+  int screenX = GRID_X + x * BLOCK_SIZE;
+  int screenY = GRID_Y + y * BLOCK_SIZE;
+  display.fillRect(screenX, screenY, BLOCK_SIZE - 1, BLOCK_SIZE - 1, color);
+}
+
+void drawBoard() {
+  // Draw placed blocks
+  for (int y = 0; y < GRID_HEIGHT; y++) {
+    for (int x = 0; x < GRID_WIDTH; x++) {
+      if (board[y][x] != 0) {
+        drawBlock(x, y, SSD1306_WHITE);
+      }
+    }
+  }
+  
+  // Draw current piece
+  for (int i = 0; i < 4; i++) {
+    int blockX = pieceX + current_offsets[i][0];
+    int blockY = pieceY + current_offsets[i][1];
+    
+    if (blockY >= 0 && blockY < GRID_HEIGHT) {
+      drawBlock(blockX, blockY, SSD1306_WHITE);
+    }
+  }
+}
+
+void drawUI() {
+  // Draw game border
+  display.drawRect(GRID_X - 1, GRID_Y - 1, GRID_WIDTH * BLOCK_SIZE + 1, GRID_HEIGHT * BLOCK_SIZE + 1, SSD1306_WHITE);
+  
+  // Draw info line at top
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.print("-");
+  display.print(score);
+  display.setCursor(30, 0);
+  display.print("L");
+  display.print(level);
+  display.setCursor(60, 0);
+  display.print("HS");
+  display.print(highScore);
+}
+
+void drawSplash() {
+  display.setTextSize(2);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(2, 16);
+  display.println("Hello");
+  display.setCursor(2, 40);
+  display.println("There");
+  display.setTextSize(1);
+  display.setCursor(14, 60);
+  display.println("Press");
+  display.setCursor(24, 68);
+  display.print("button");
+}
+
+void drawMenu() {
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(16, 8);
+  display.println("GAMES");
+
+  int itemY = 32;
+  if (menuIndex == MENU_TETRIS) {
+    display.fillRect(4, itemY - 2, 56, 12, SSD1306_WHITE);
+    display.setTextColor(SSD1306_BLACK);
+  }
+  display.setCursor(8, itemY);
+  display.print("TETRIS");
+
+  display.setTextColor(SSD1306_WHITE);
+  itemY += 16;
+  if (menuIndex == MENU_SNAKE) {
+    display.fillRect(4, itemY - 2, 56, 12, SSD1306_WHITE);
+    display.setTextColor(SSD1306_BLACK);
+  }
+  display.setCursor(8, itemY);
+  display.print("SNAKE");
+
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(8, 56);
+  display.print("L/R=LR Rot=Dn Drop=Up");
+}
+
+void startTetris() {
+  score = 0;
+  level = 1;
+  dropInterval = 500;
+  lastDropTime = millis();
+  initBoard();
+  spawnPiece();
+  gameOver = false;
+  lastGame = STATE_TETRIS;
+  appState = STATE_TETRIS;
+}
+
+void spawnSnakeFood() {
+  bool valid = false;
+  while (!valid) {
+    valid = true;
+    snakeFoodX = random(SNAKE_WIDTH);
+    snakeFoodY = random(SNAKE_HEIGHT);
+    for (uint8_t i = 0; i < snakeLength; i++) {
+      if (snakeX[i] == snakeFoodX && snakeY[i] == snakeFoodY) {
+        valid = false;
+        break;
+      }
+    }
+  }
+}
+
+void startSnake() {
+  score = 0;
+  level = 1;
+  snakeLength = 3;
+  snakeDir = 1;
+  int startX = SNAKE_WIDTH / 2;
+  int startY = SNAKE_HEIGHT / 2;
+  snakeX[0] = startX;
+  snakeY[0] = startY;
+  snakeX[1] = startX - 1;
+  snakeY[1] = startY;
+  snakeX[2] = startX - 2;
+  snakeY[2] = startY;
+  lastSnakeMoveTime = millis();
+  snakeMoveInterval = 300;
+  gameOver = false;
+  lastGame = STATE_SNAKE;
+  appState = STATE_SNAKE;
+  spawnSnakeFood();
+}
+
+void drawSnakeBlock(int x, int y, uint8_t color) {
+  int screenX = SNAKE_X + x * SNAKE_BLOCK_SIZE;
+  int screenY = SNAKE_Y + y * SNAKE_BLOCK_SIZE;
+  display.fillRect(screenX, screenY, SNAKE_BLOCK_SIZE - 1, SNAKE_BLOCK_SIZE - 1, color);
+}
+
+void drawSnake() {
+  display.drawRect(SNAKE_X - 1, SNAKE_Y - 1, SNAKE_WIDTH * SNAKE_BLOCK_SIZE + 1, SNAKE_HEIGHT * SNAKE_BLOCK_SIZE + 1, SSD1306_WHITE);
+  for (uint8_t i = 0; i < snakeLength; i++) {
+    drawSnakeBlock(snakeX[i], snakeY[i], SSD1306_WHITE);
+  }
+  drawSnakeBlock(snakeFoodX, snakeFoodY, SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(2, 2);
+  display.print("SNAKE");
+}
+
+void drawGameOver() {
+  int boxX = GRID_X + 4;
+  int boxY = GRID_Y + 20;
+  int boxW = GRID_WIDTH * BLOCK_SIZE - 8;
+  int boxH = 24;
+  display.fillRect(boxX, boxY, boxW, boxH, SSD1306_BLACK);
+  display.drawRect(boxX, boxY, boxW, boxH, SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(boxX + 6, boxY + 4);
+  display.println("GAME OVER");
+  display.setCursor(boxX + 6, boxY + 14);
+  display.print("Score: ");
+  display.println(score);
+}
+
+// ===== SETUP & LOOP =====
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  
+  // Initialize display
+  Wire.begin(SDA_PIN, SCL_PIN);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDRESS)) {
+    while (1);
+  }
+  display.setRotation(3);
+  
+  // Initialize persistent storage
+  preferences.begin("tetris", false);
+  highScore = preferences.getUInt("highScore", 0);
+  
+  // Initialize buttons
+  pinMode(BTN_LEFT, INPUT_PULLUP);
+  pinMode(BTN_RIGHT, INPUT_PULLUP);
+  pinMode(BTN_ROTATE, INPUT_PULLUP);
+  pinMode(BTN_DROP, INPUT_PULLUP);
+  
+  // Initialize game
+  randomSeed(analogRead(0));
+  splashStartTime = millis();
+  
+  Serial.println("Tetris started!");
+}
+
+void loop() {
+  unsigned long currentTime = millis();
+
+  if (appState == STATE_SPLASH) {
+    display.clearDisplay();
+    drawSplash();
+    display.display();
+
+    if (buttonPressed(0, BTN_LEFT) || buttonPressed(1, BTN_ROTATE) ||
+        buttonPressed(2, BTN_RIGHT) || buttonPressed(3, BTN_DROP)) {
+      appState = STATE_MENU;
+    }
+    delay(20);
+    return;
+  }
+
+  if (appState == STATE_MENU) {
+    if (buttonPressed(1, BTN_ROTATE) && menuIndex > 0) {
+      menuIndex--;
+    }
+    if (buttonPressed(3, BTN_DROP) && menuIndex < MENU_ITEM_COUNT - 1) {
+      menuIndex++;
+    }
+    if (buttonPressed(0, BTN_LEFT)) {
+      if (menuIndex == MENU_TETRIS) {
+        startTetris();
+      } else if (menuIndex == MENU_SNAKE) {
+        startSnake();
+      }
+    }
+
+    display.clearDisplay();
+    drawMenu();
+    display.display();
+    delay(20);
+    return;
+  }
+
+  if (appState == STATE_GAMEOVER) {
+    display.clearDisplay();
+    drawGameOver();
+    display.display();
+    if (buttonPressed(0, BTN_LEFT) || buttonPressed(1, BTN_ROTATE) ||
+        buttonPressed(2, BTN_RIGHT) || buttonPressed(3, BTN_DROP)) {
+      appState = STATE_MENU;
+    }
+    delay(20);
+    return;
+  }
+
+  if (appState == STATE_TETRIS) {
+    // ===== BUTTON INPUT =====
+    // Remap physical buttons: left -> drop, rotate -> left, right -> rotate, drop -> right
+    if (buttonPressed(0, BTN_LEFT)) {
+      while (canMove(current_offsets, pieceX, pieceY + 1)) {
+        pieceY++;
+      }
+      lastDropTime = currentTime;
+    }
+
+    if (buttonPressed(1, BTN_ROTATE) && canMove(current_offsets, pieceX - 1, pieceY)) {
+      pieceX--;
+    }
+
+    if (buttonPressed(2, BTN_RIGHT)) {
+      if (currentPiece != 1) { // not O
+        int8_t new_offsets[4][2];
+        for (int i = 0; i < 4; i++) {
+          new_offsets[i][0] = -current_offsets[i][1];
+          new_offsets[i][1] = current_offsets[i][0];
+        }
+        if (canMove(new_offsets, pieceX, pieceY)) {
+          memcpy(current_offsets, new_offsets, sizeof(current_offsets));
+        }
+      }
+    }
+
+    if (buttonPressed(3, BTN_DROP) && canMove(current_offsets, pieceX + 1, pieceY)) {
+      pieceX++;
+    }
+
+    // ===== PIECE FALLING =====
+    if (currentTime - lastDropTime >= dropInterval) {
+      if (canMove(current_offsets, pieceX, pieceY + 1)) {
+        pieceY++;
+      } else {
+        // Place piece and spawn new one
+        placePiece();
+        clearLines();
+        spawnPiece();
+      }
+      lastDropTime = currentTime;
+    }
+
+    // ===== RENDERING =====
+    display.clearDisplay();
+    drawBoard();
+    drawUI();
+    display.display();
+
+    if (gameOver) {
+      if (score > highScore) {
+        highScore = score;
+        preferences.putUInt("highScore", highScore);
+      }
+      appState = STATE_GAMEOVER;
+    }
+
+    delay(20); // ~50 FPS
+    return;
+  }
+
+  if (appState == STATE_SNAKE) {
+    if (buttonPressed(0, BTN_LEFT)) {
+      snakeDir = 1; // right
+    }
+    if (buttonPressed(2, BTN_RIGHT)) {
+      snakeDir = 3; // left
+    }
+    if (buttonPressed(1, BTN_ROTATE)) {
+      snakeDir = 2; // down
+    }
+    if (buttonPressed(3, BTN_DROP)) {
+      snakeDir = 0; // up
+    }
+
+    if (currentTime - lastSnakeMoveTime >= snakeMoveInterval) {
+      int headX = snakeX[0];
+      int headY = snakeY[0];
+      switch (snakeDir) {
+        case 0:
+          headY--;
+          break;
+        case 1:
+          headX++;
+          break;
+        case 2:
+          headY++;
+          break;
+        case 3:
+          headX--;
+          break;
+      }
+
+      if (headX < 0 || headX >= SNAKE_WIDTH || headY < 0 || headY >= SNAKE_HEIGHT) {
+        gameOver = true;
+      } else {
+        for (uint8_t i = 0; i < snakeLength; i++) {
+          if (snakeX[i] == headX && snakeY[i] == headY) {
+            gameOver = true;
+            break;
+          }
+        }
+      }
+
+      if (!gameOver) {
+        bool ateFood = (headX == snakeFoodX && headY == snakeFoodY);
+        for (int i = snakeLength - 1; i > 0; i--) {
+          snakeX[i] = snakeX[i - 1];
+          snakeY[i] = snakeY[i - 1];
+        }
+        snakeX[0] = headX;
+        snakeY[0] = headY;
+
+        if (ateFood) {
+          snakeLength++;
+          score += 10;
+          if (snakeMoveInterval > 120) {
+            snakeMoveInterval -= 10;
+          }
+          spawnSnakeFood();
+        }
+      }
+
+      lastSnakeMoveTime = currentTime;
+    }
+
+    display.clearDisplay();
+    drawSnake();
+    display.display();
+
+    if (gameOver) {
+      appState = STATE_GAMEOVER;
+    }
+
+    delay(20);
+    return;
+  }
+}
