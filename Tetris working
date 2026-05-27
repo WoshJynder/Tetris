@@ -280,18 +280,22 @@ void drawUI()
 {
   // Draw game border
   display.drawRect(GRID_X, GRID_Y, GRID_WIDTH * BLOCK_SIZE, GRID_HEIGHT * BLOCK_SIZE, SSD1306_WHITE);
-
-  // Draw bottom info line
+  int infoY = GRID_Y + GRID_HEIGHT * BLOCK_SIZE;
+  // Draw high score at top
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
-  int infoY = GRID_Y + GRID_HEIGHT * BLOCK_SIZE;
-  display.setCursor(1, infoY);
-  //display.print("L");
-  display.print(level);
+  display.setCursor(32, infoY);
+  //display.print("HS:");
+  display.print(highScore);
 
-  int scoreX = display.width() - 30;
-  display.setCursor(scoreX, infoY);
+  // Draw bottom info line
+  display.setCursor(32, 2);
   display.print(score);
+
+  int levelX = display.width() - 10;
+  display.setCursor(2, infoY);
+  display.print("L");
+  display.print(level);
 }
 
 void drawSplash()
